@@ -6,7 +6,10 @@ dist/
 *.exe
 
 # Local dev tools & original archives (not part of open-source repo)
-tools/
+tools/godot/
+tools/ffdec/
+tools/ruffle/
+tools/*.zip
 original/
 zombie.zip
 

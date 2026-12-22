@@ -44,7 +44,7 @@ class SplitPlaneView extends Control:
 		if owner_renderer == null or owner_renderer.sim == null or owner_renderer._floor_tex == null:
 			return
 		var s := owner_renderer.sim
-		if s.game_mode != "DeathMatch":
+		if not s.is_split_screen():
 			return
 		var scalar := 320.0 / 480.0
 		var side0 := SaveData.dm_view_side % 2
@@ -53,7 +53,7 @@ class SplitPlaneView extends Control:
 			return
 		var cam := s.dm_camera_rects[p_idx]
 		owner_renderer.draw_viewport_plane_on(self, cam, Vector2.ZERO, scalar)
-		# Draw both players' above-head HUDs if inside this clipped viewport!
+		# Draw all players' above-head HUDs if inside this clipped viewport!
 		for p in s.players:
 			owner_renderer.draw_single_player_hud_on(self, p, cam, Vector2.ZERO, scalar)
 
@@ -150,10 +150,10 @@ func bind_world(t_sim: WorldSim) -> void:
 	_cover_tex = AssetDB.get_tex(rd["cover"])
 	_decal_mask_img = AssetDB.get_img(rd["decal_mask"])
 	_floor_dirty = false
-	var is_dm := (sim.game_mode == "DeathMatch")
+	var is_split := sim.is_split_screen()
 	if _dm_left_view != null:
-		_dm_left_view.visible = is_dm
-		_dm_right_view.visible = is_dm
+		_dm_left_view.visible = is_split
+		_dm_right_view.visible = is_split
 	refresh_draw()
 
 
@@ -222,7 +222,7 @@ func _draw() -> void:
 		return
 	consume_decals()
 
-	if sim.game_mode == "DeathMatch":
+	if sim.is_split_screen():
 		draw_rect(Rect2(0, 0, 640, 480), Color(0.08, 0.08, 0.08, 1.0), true)
 		if _dm_left_view != null:
 			_dm_left_view.visible = true
@@ -245,7 +245,7 @@ func _draw() -> void:
 func draw_top_overlays_on(canvas: CanvasItem) -> void:
 	if sim == null:
 		return
-	if sim.game_mode == "DeathMatch":
+	if sim.is_split_screen():
 		canvas.draw_line(Vector2(320, 80), Vector2(320, 400), Color.BLACK, 2.0)
 
 	# Explosion brightness flash (exact CWorld.Process_Brightness)
@@ -357,9 +357,13 @@ func _draw_thing_on(canvas: CanvasItem, t: Dictionary, shake_cam: Vector2, scree
 		"fireball":
 			sp_key = "fireball"
 			f_idx = int(floor(float(t.get("sprite_frame", 0.0)))) % 16
+			if bool(t.get("tint_green", false)):
+				col = Color(0.45, 1.0, 0.35, col.a)
 		"explosion":
 			sp_key = "explosion"
 			f_idx = clampi(int(floor(float(t.get("sprite_frame", 0.0)))), 0, 17)
+			if bool(t.get("tint_green", false)):
+				col = Color(0.55, 1.0, 0.42, col.a)
 		"muzzle_flash":
 			sp_key = str(t["sprite_key"])
 			f_idx = int(round(WorldSim.wrap_angle(float(t["angle"])) / (TAU / 8.0))) % 8
@@ -444,6 +448,17 @@ func draw_single_player_hud_on(canvas: CanvasItem, p: Dictionary, cam: Rect2, sc
 	var fsz := maxi(9, int(round(12.0 * scalar)))
 	_draw_crisp_hud_label_on(canvas, text_pos, txt, 92.0, fsz, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER)
 
+	# Optional compact tag above weapon name for AI Bots and TDM teams
+	var tag := str(p.get("bot_label", ""))
+	if not tag.is_empty():
+		var tag_col := Color(0.45, 0.95, 1.0)
+		if sim.arena_mode == "TDM":
+			tag_col = Color(1.0, 0.35, 0.35) if int(p.get("team_id", 1)) == 1 else Color(0.42, 0.72, 1.0)
+		elif sim.arena_mode == "FFA":
+			tag_col = Color(1.0, 0.92, 0.42) if not bool(p.get("is_bot", false)) else Color(0.75, 0.95, 0.65)
+		var tag_fsz := maxi(8, int(round(10.0 * scalar)))
+		_draw_crisp_hud_label_on(canvas, Vector2(round(pos.x - 46.0), round(text_pos.y - 11.5 * scalar)), tag, 92.0, tag_fsz, tag_col, HORIZONTAL_ALIGNMENT_CENTER)
+
 	canvas.draw_rect(Rect2(bar_pos.x - 1.0, bar_pos.y - 1.0, bar_w + 2.0, bar_h + 2.0), Color.BLACK, true)
 	canvas.draw_rect(Rect2(bar_pos.x, bar_pos.y, bar_w, bar_h), Color(0.18, 0.05, 0.05, 1.0), true)
 	var fill_col := Color(0.08, 0.92, 0.08) if hp_ratio > 0.5 else (Color(0.95, 0.82, 0.08) if hp_ratio > 0.25 else Color(0.95, 0.14, 0.10))
@@ -498,6 +513,35 @@ func _draw_score_top_bar_on(canvas: CanvasItem) -> void:
 
 # @GeneratedBy:AI
 func _draw_dm_top_bar_on(canvas: CanvasItem) -> void:
+	if sim.is_arena_extended():
+		var target := sim.arena_target_score
+		if sim.arena_mode == "TDM":
+			var r_sc := int(sim.arena_scores.get(1, 0))
+			var b_sc := int(sim.arena_scores.get(2, 0))
+			var r_wh := int(floor(float(sim.arena_wheels.get(1, 0.0))))
+			var b_wh := int(floor(float(sim.arena_wheels.get(2, 0.0))))
+			_draw_outlined_text_on(canvas, Vector2(18, 30), "RED  %03d (+%d/s)" % [r_sc, r_wh], 230.0, 18, Color(1.0, 0.42, 0.42), HORIZONTAL_ALIGNMENT_LEFT, 1.8)
+			_draw_outlined_text_on(canvas, Vector2(230, 30), "TARGET %d" % target, 180.0, 15, Color(1.0, 0.95, 0.65), HORIZONTAL_ALIGNMENT_CENTER, 1.6)
+			_draw_outlined_text_on(canvas, Vector2(392, 30), "(+%d/s) %03d  BLUE" % [b_wh, b_sc], 230.0, 18, Color(0.45, 0.78, 1.0), HORIZONTAL_ALIGNMENT_RIGHT, 1.8)
+		else:
+			# FFA multi-bot leaderboard (top 3 contenders)
+			var board: Array = []
+			for p in sim.players:
+				var k := int(p["player_index"])
+				var lbl := str(p.get("bot_label", "P%d" % (k + 1)))
+				board.append({"lbl": lbl, "sc": int(sim.arena_scores.get(k, 0)), "wh": int(floor(float(sim.arena_wheels.get(k, 0.0))))})
+			board.sort_custom(func(a, b): return int(a["sc"]) > int(b["sc"]))
+			var parts: Array[String] = []
+			for i in range(mini(3, board.size())):
+				var e: Dictionary = board[i]
+				parts.append("%s:%d(+%d/s)" % [e["lbl"], e["sc"], e["wh"]])
+			var hdr := "   |   ".join(parts)
+			_draw_outlined_text_on(canvas, Vector2(10, 26), hdr, 620.0, 15, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, 1.6)
+			_draw_outlined_text_on(canvas, Vector2(200, 46), "FFA ARENA  •  TARGET %d" % target, 240.0, 12, Color(1.0, 0.92, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 1.3)
+		var footer := "[TAB] SWITCH SIDES  •  [P] PAUSE" if sim.is_split_screen() else "KILL: PLAYER +20 / DEVIL +5 / ZOMBIE +1  •  [P] PAUSE"
+		_draw_outlined_text_on(canvas, Vector2(80, 456), footer, 480.0, 11, Color(0.88, 0.88, 0.88), HORIZONTAL_ALIGNMENT_CENTER, 1.2)
+		return
+
 	var target := WorldSim.DM_KILL_TARGETS[clampi(SaveData.game_amount, 0, 3)]
 	var left_name := "PLAYER 1" if SaveData.dm_view_side == 0 else "PLAYER 2"
 	var right_name := "PLAYER 2" if SaveData.dm_view_side == 0 else "PLAYER 1"

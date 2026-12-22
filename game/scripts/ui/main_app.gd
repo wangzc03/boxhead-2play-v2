@@ -1217,6 +1217,7 @@ func _show_select_world() -> void:
 	app_state = "SELECT"
 	renderer.visible = false
 	sim = null
+	AssetDB.reload_custom_maps()
 	_clear_ui()
 
 	_add_watermark_bg()
@@ -1301,14 +1302,28 @@ func _show_select_world() -> void:
 	inner_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	map_card.add_child(inner_frame)
 
-	# Top-left N/18 white slanted trapezoid tab (drawn ON TOP of inner_frame, Calibri Regular!)
+	# Top-left N/Total white slanted trapezoid tab (drawn ON TOP of inner_frame, Calibri Regular!)
+	var total_rooms := AssetDB.get_room_count()
 	var corner_tab := MapCornerTab.new()
-	corner_tab.text = "%d/18" % (r_idx + 1)
+	corner_tab.text = "%d/%d" % [r_idx + 1, total_rooms]
 	corner_tab.tab_font = _font_calibri_reg
 	corner_tab.position = Vector2(5, 5)
-	corner_tab.size = Vector2(44, 15)
+	corner_tab.size = Vector2(50 if total_rooms >= 100 else 46, 15)
 	corner_tab.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	map_card.add_child(corner_tab)
+
+	if bool(rd.get("is_custom", false)):
+		var c_badge := Panel.new()
+		c_badge.position = Vector2(283, 7)
+		c_badge.size = Vector2(60, 17)
+		var cb_sb := StyleBoxFlat.new()
+		cb_sb.bg_color = Color(0.84, 0.14, 0.14, 0.92)
+		cb_sb.set_corner_radius_all(3)
+		c_badge.add_theme_stylebox_override("panel", cb_sb)
+		c_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		map_card.add_child(c_badge)
+		var c_lbl := _make_label(c_badge, "CUSTOM", Rect2(0, -1, 60, 17), 10, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, _font_calibri_bold)
+		c_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 	# Iconic bottom white trapezoid map-name plaque ("BIG BOXY")
 	var plaque := TrapezoidBanner.new()
@@ -1330,6 +1345,39 @@ func _show_select_world() -> void:
 				_open_highscores_modal(current_mode, r_idx),
 			Color(0.03, 0.03, 0.03), Color(0.85, 0.08, 0.08), _font_calibri_bold
 		)
+	else:
+		# Local Arena / TDM quick pills neatly aligned across the exact width of map_card (x=216..566)!
+		var mode_txt := "MODE: TDM" if SaveData.dm_mode_variant == 1 else "MODE: FFA"
+		_make_pill_button(ui_root, mode_txt, Rect2(216, 110, 74, 21), 9, func():
+			SoundManager.play_sfx("click2")
+			SaveData.dm_mode_variant = (SaveData.dm_mode_variant + 1) % 2
+			SaveData.save_data()
+			_show_select_world()
+		, SaveData.dm_mode_variant == 1)
+
+		var dm_bot_txt := "BOTS: %d" % SaveData.dm_bot_count
+		_make_pill_button(ui_root, dm_bot_txt, Rect2(296, 110, 70, 21), 9, func():
+			SoundManager.play_sfx("click2")
+			SaveData.dm_bot_count = (SaveData.dm_bot_count + 1) % 5
+			SaveData.save_data()
+			_show_select_world()
+		, SaveData.dm_bot_count > 0)
+
+		var p2_txt := "P2: BOT" if SaveData.dm_p2_is_bot else "P2: 2P"
+		_make_pill_button(ui_root, p2_txt, Rect2(372, 110, 72, 21), 9, func():
+			SoundManager.play_sfx("click2")
+			SaveData.dm_p2_is_bot = not SaveData.dm_p2_is_bot
+			SaveData.save_data()
+			_show_select_world()
+		, SaveData.dm_p2_is_bot)
+
+		var z_txt := "ZOMBIES: ON" if SaveData.dm_zombies_active else "ZOMBIES: OFF"
+		_make_pill_button(ui_root, z_txt, Rect2(450, 110, 116, 21), 9, func():
+			SoundManager.play_sfx("click2")
+			SaveData.dm_zombies_active = not SaveData.dm_zombies_active
+			SaveData.save_data()
+			_show_select_world()
+		, SaveData.dm_zombies_active)
 
 	# Left & Right large triangular map arrows
 	var arr_l := TriangleArrowBtn.new(false)
@@ -1361,16 +1409,36 @@ func _show_select_world() -> void:
 		Color(0.14, 0.14, 0.14), Color(0.88, 0.08, 0.08), _font_bold
 	)
 
-	# Bottom white pill buttons: OPTIONS & CONTROLS (exact Image 3 placement right above the 4 badges!)
-	_make_pill_button(ui_root, "OPTIONS", Rect2(230, 374, 94, 26), 11, func():
-		SoundManager.play_sfx("click2")
-		_open_options_modal()
-	, false)
+	# Bottom white pill buttons: OPTIONS & CONTROLS (+ AI BOTS selector in Single/Coop!)
+	if not is_dm:
+		var max_bots := 3 if current_mode == "Single" else 2
+		var cur_bots := clampi(SaveData.coop_bot_count, 0, max_bots)
+		_make_pill_button(ui_root, "OPTIONS", Rect2(184, 374, 76, 26), 10, func():
+			SoundManager.play_sfx("click2")
+			_open_options_modal()
+		, false)
 
-	_make_pill_button(ui_root, "CONTROLS", Rect2(334, 374, 100, 26), 11, func():
-		SoundManager.play_sfx("click2")
-		_open_controls_modal()
-	, false)
+		_make_pill_button(ui_root, "CONTROLS", Rect2(265, 374, 84, 26), 10, func():
+			SoundManager.play_sfx("click2")
+			_open_controls_modal()
+		, false)
+
+		_make_pill_button(ui_root, "AI BOTS: %d" % cur_bots, Rect2(354, 374, 80, 26), 10, func():
+			SoundManager.play_sfx("click2")
+			SaveData.coop_bot_count = (cur_bots + 1) % (max_bots + 1)
+			SaveData.save_data()
+			_show_select_world()
+		, cur_bots > 0)
+	else:
+		_make_pill_button(ui_root, "OPTIONS", Rect2(230, 374, 94, 26), 11, func():
+			SoundManager.play_sfx("click2")
+			_open_options_modal()
+		, false)
+
+		_make_pill_button(ui_root, "CONTROLS", Rect2(334, 374, 100, 26), 11, func():
+			SoundManager.play_sfx("click2")
+			_open_controls_modal()
+		, false)
 
 	_add_stc_credit(ui_root)
 
@@ -1413,10 +1481,11 @@ func _build_char_card(parent: Node, pos: Vector2, card_sz: float, p_num: int) ->
 	al.size = Vector2(16, 26)
 	al.pressed.connect(func():
 		SoundManager.play_sfx("click2")
+		var n_chars := AssetDB.get_character_count()
 		if p_num == 1:
-			SaveData.p1_character_index = posmod(SaveData.p1_character_index - 1, 4)
+			SaveData.p1_character_index = posmod(SaveData.p1_character_index - 1, n_chars)
 		else:
-			SaveData.p2_character_index = posmod(SaveData.p2_character_index - 1, 4)
+			SaveData.p2_character_index = posmod(SaveData.p2_character_index - 1, n_chars)
 		SaveData.save_data()
 		_show_select_world()
 	)
@@ -1427,10 +1496,11 @@ func _build_char_card(parent: Node, pos: Vector2, card_sz: float, p_num: int) ->
 	ar.size = Vector2(16, 26)
 	ar.pressed.connect(func():
 		SoundManager.play_sfx("click2")
+		var n_chars := AssetDB.get_character_count()
 		if p_num == 1:
-			SaveData.p1_character_index = posmod(SaveData.p1_character_index + 1, 4)
+			SaveData.p1_character_index = posmod(SaveData.p1_character_index + 1, n_chars)
 		else:
-			SaveData.p2_character_index = posmod(SaveData.p2_character_index + 1, 4)
+			SaveData.p2_character_index = posmod(SaveData.p2_character_index + 1, n_chars)
 		SaveData.save_data()
 		_show_select_world()
 	)
@@ -1453,52 +1523,58 @@ func _open_options_modal() -> void:
 	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	ui_root.add_child(dim)
 
-	var card := _make_white_card(dim, Rect2(46, 54, 548, 372), 10, 2)
+	var card := _make_white_card(dim, Rect2(46, 30, 548, 420), 10, 2)
 
-	var y := 20.0
+	var y := 16.0
 	_add_boxhead_option_row(card, y, "Difficulty:", [
 		["BEGINNER", 74], ["INTERMEDIATE", 98], ["EXPERT", 68], ["NIGHTMARE", 82]
 	], SaveData.difficulty, "Sets the difficulty of the level: escalates the level and the upgrades accordingly", false, func(v):
 		SaveData.difficulty = v; SaveData.save_data(); _open_options_modal()
 	)
-	y += 50.0
+	y += 48.0
 	_add_boxhead_option_row(card, y, "Object collision:", [
 		["OFF", 70], ["ON", 70]
 	], 1 if SaveData.collisions_active else 0, "Turns the Collisions with Zombies, Fake walls & barrels on/off.", true, func(v):
 		SaveData.collisions_active = (v == 1); SaveData.save_data(); _open_options_modal()
 	)
-	y += 50.0
+	y += 48.0
 	_add_boxhead_option_row(card, y, "Devils:", [
 		["OFF", 70], ["ON", 70]
 	], 1 if SaveData.devils_active else 0, "Turns the Devils on/off, when off the Devils do not spawn.", true, func(v):
 		SaveData.devils_active = (v == 1); SaveData.save_data(); _open_options_modal()
 	)
-	y += 50.0
+	y += 48.0
+	_add_boxhead_option_row(card, y, "Green Devils:", [
+		["OFF", 64], ["BOMBER", 82], ["BOMBER+RANGED", 128]
+	], SaveData.green_devil_mode, "Green Devil explodes on death! Compare pure Bomber vs Ranged prototype.", false, func(v):
+		SaveData.green_devil_mode = v; SaveData.save_data(); _open_options_modal()
+	)
+	y += 48.0
 	_add_boxhead_option_row(card, y, "Friendly Fire:", [
 		["OFF", 70], ["ON", 70]
 	], 1 if SaveData.damage_active else 0, "Turns the Friendly damage on/off, however damage from barrels is still applicable.", true, func(v):
 		SaveData.damage_active = (v == 1); SaveData.save_data(); _open_options_modal()
 	)
-	y += 50.0
+	y += 48.0
 	_add_boxhead_option_row(card, y, "Game speed:", [
 		["SLOW", 70], ["NORMAL", 74], ["FAST", 70]
 	], SaveData.game_speed, "Sets the speed of the game, slow = speed / 2, normal = normal speed, and Fast = speed x 2", false, func(v):
 		SaveData.game_speed = v; SaveData.save_data(); _open_options_modal()
 	)
-	y += 50.0
+	y += 48.0
 	_add_boxhead_option_row(card, y, "Number of games:", [
 		["FIRST TO 5", 76], ["FIRST TO 10", 82], ["FIRST TO 20", 82], ["FIRST TO 50", 82]
 	], SaveData.game_amount, "Number of games to play in Death Match mode! First one to reach 5, 10, 20 or 50 Frags.", false, func(v):
 		SaveData.game_amount = v; SaveData.save_data(); _open_options_modal()
 	)
 
-	_make_pill_button(card, "RESET", Rect2(194, 330, 74, 24), 10, func():
+	_make_pill_button(card, "RESET", Rect2(194, 380, 74, 24), 10, func():
 		SoundManager.play_sfx("click2")
 		SaveData.reset_options()
 		_open_options_modal()
 	, false)
 
-	_make_pill_button(card, "CLOSE", Rect2(280, 330, 74, 24), 10, func():
+	_make_pill_button(card, "CLOSE", Rect2(280, 380, 74, 24), 10, func():
 		SoundManager.play_sfx("click2")
 		_show_select_world()
 	, false)
@@ -1895,10 +1971,13 @@ func _handle_world_complete(state: String) -> void:
 	var mode := sim.game_mode if sim else current_mode
 	renderer.visible = false
 
+	var custom_win_txt := sim.arena_winner_text if sim else ""
+	var custom_win_char := sim.arena_winner_char_idx if sim else -1
+
 	if state == "player1 wins":
-		_transition_to(func(): _show_dm_winner(0, r_idx))
+		_transition_to(func(): _show_dm_winner(0, r_idx, custom_win_txt, custom_win_char))
 	elif state == "player2 wins":
-		_transition_to(func(): _show_dm_winner(1, r_idx))
+		_transition_to(func(): _show_dm_winner(1, r_idx, custom_win_txt, custom_win_char))
 	elif state == "quit" and mode == "DeathMatch":
 		_transition_to(_show_select_world)
 	else:
@@ -1999,7 +2078,7 @@ func _show_debrief(mode: String, r_idx: int, final_score: int) -> void:
 
 
 # @GeneratedBy:AI
-func _show_dm_winner(winner_idx: int, r_idx: int) -> void:
+func _show_dm_winner(winner_idx: int, r_idx: int, custom_win_txt: String = "", custom_char_idx: int = -1) -> void:
 	app_state = "DEBRIEF_WINNER"
 	_clear_ui()
 	SoundManager.play_sfx("world_end")
@@ -2020,7 +2099,7 @@ func _show_dm_winner(winner_idx: int, r_idx: int) -> void:
 		ui_root.add_child(sk)
 
 	# Full-body winning character (DefineSprite_532)
-	var char_idx := SaveData.p1_character_index if winner_idx == 0 else SaveData.p2_character_index
+	var char_idx := custom_char_idx if custom_char_idx >= 0 else (SaveData.p1_character_index if winner_idx == 0 else SaveData.p2_character_index)
 	var wtex := AssetDB.get_winner_portrait(char_idx)
 	if wtex != null:
 		var wr := TextureRect.new()
@@ -2036,14 +2115,14 @@ func _show_dm_winner(winner_idx: int, r_idx: int) -> void:
 		_transition_to(_show_main_menu)
 	)
 
-	# Horizontal translucent grey banner with "PLAYER 1 WINS" (exact Sprite 537!)
+	# Horizontal translucent grey banner with winner title (exact Sprite 537!)
 	var band := ColorRect.new()
 	band.color = Color(0.35, 0.35, 0.35, 0.65)
 	band.position = Vector2(0, 250)
 	band.size = Vector2(640, 44)
 	ui_root.add_child(band)
 
-	var win_str := "PLAYER %d WINS" % (winner_idx + 1)
+	var win_str := custom_win_txt if not custom_win_txt.is_empty() else ("PLAYER %d WINS" % (winner_idx + 1))
 	_add_white_glow_stack(band, win_str, Rect2(0, 0, 640, 44), 34, _font_rounded, HORIZONTAL_ALIGNMENT_CENTER, [24, 18, 12, 7, 3], [0.14, 0.24, 0.38, 0.60, 0.92])
 	_make_label(band, win_str, Rect2(0, 0, 640, 44), 34, Color.BLACK, HORIZONTAL_ALIGNMENT_CENTER, _font_rounded)
 

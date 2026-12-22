@@ -1,0 +1,69 @@
+{
+  "_comment": "Boxhead V2 四档难度配置文件（可直接用记事本微调数值，游戏启动/开局自动读取；0=BEGINNER低难, 1=INTERMEDIATE普通, 2=EXPERT高难, 3=NIGHTMARE噩梦）",
+  "presets": {
+    "0": {
+      "name": "BEGINNER",
+      "zombie_speed_scale": 0.62,
+      "zombie_speed_cap": 1.8,
+      "zombie_count_scale": 1.30,
+      "devil_speed_scale": 0.65,
+      "arena_zombie_max": 24,
+      "arena_zombie_spawn_ticks": 32,
+      "arena_devil_max": 2,
+      "bot_speed_scale": 0.78,
+      "bot_fire_interval_scale": 1.85,
+      "bot_pre_aim_ticks": 10,
+      "bot_pause_ticks": 16,
+      "bot_enemy_damage_scale": 0.55,
+      "bot_aim_inaccuracy_rad": 0.24
+    },
+    "1": {
+      "name": "INTERMEDIATE",
+      "zombie_speed_scale": 0.80,
+      "zombie_speed_cap": 2.6,
+      "zombie_count_scale": 1.35,
+      "devil_speed_scale": 0.82,
+      "arena_zombie_max": 22,
+      "arena_zombie_spawn_ticks": 36,
+      "arena_devil_max": 2,
+      "bot_speed_scale": 0.88,
+      "bot_fire_interval_scale": 1.35,
+      "bot_pre_aim_ticks": 6,
+      "bot_pause_ticks": 10,
+      "bot_enemy_damage_scale": 0.75,
+      "bot_aim_inaccuracy_rad": 0.14
+    },
+    "2": {
+      "name": "EXPERT",
+      "zombie_speed_scale": 1.00,
+      "zombie_speed_cap": 5.0,
+      "zombie_count_scale": 1.15,
+      "devil_speed_scale": 1.00,
+      "arena_zombie_max": 18,
+      "arena_zombie_spawn_ticks": 42,
+      "arena_devil_max": 2,
+      "bot_speed_scale": 0.98,
+      "bot_fire_interval_scale": 1.00,
+      "bot_pre_aim_ticks": 2,
+      "bot_pause_ticks": 4,
+      "bot_enemy_damage_scale": 1.00,
+      "bot_aim_inaccuracy_rad": 0.05
+    },
+    "3": {
+      "name": "NIGHTMARE",
+      "zombie_speed_scale": 1.12,
+      "zombie_speed_cap": 5.0,
+      "zombie_count_scale": 1.35,
+      "devil_speed_scale": 1.08,
+      "arena_zombie_max": 24,
+      "arena_zombie_spawn_ticks": 30,
+      "arena_devil_max": 3,
+      "bot_speed_scale": 1.00,
+      "bot_fire_interval_scale": 0.85,
+      "bot_pre_aim_ticks": 1,
+      "bot_pause_ticks": 2,
+      "bot_enemy_damage_scale": 1.00,
+      "bot_aim_inaccuracy_rad": 0.02
+    }
+  }
+}

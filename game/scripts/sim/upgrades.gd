@@ -2,6 +2,7 @@
 class_name UpgradesSystem
 extends RefCounted
 
+const DifficultyCfg = preload("res://scripts/core/difficulty_config.gd")
 const BASE_FPS: float = 25.0
 const INFINITE_AMMO: int = 999999
 
@@ -80,6 +81,8 @@ var zombie_active: int = 0
 var devil_active: int = 0
 var player_count: int = 0
 var total_player_count: int = 0
+var squad_size: int = 1 # 1..4 in Single/Coop; scales zombie wave pacing smoothly when > 1
+var diff_preset: Dictionary = {}
 
 var level_zombie_spawn_rate: int = 25
 var level_zombie_max: int = 10
@@ -103,6 +106,8 @@ var _levels_table: Array = []
 # @GeneratedBy:AI
 func setup(t_world) -> void:
 	world = t_world
+	DifficultyCfg.reload_from_disk()
+	diff_preset = DifficultyCfg.get_preset(SaveData.difficulty)
 	flags.clear()
 	activated_milestones.clear()
 	_ver_counter = 1
@@ -149,24 +154,36 @@ func _build_levels_table() -> void:
 
 # @GeneratedBy:AI
 func apply_difficulty(diff: int, game_mode: String) -> void:
+	diff_preset = DifficultyCfg.get_preset(diff)
 	var target_lv := 1
 	var target_mult := 1
 	if game_mode == "DeathMatch":
-		target_mult = 200
+		# Extended multi-bot Arena uses base un-upgraded weapons (no RapidFire/Cluster spam!)
+		# Classic 2P 1v1 DeathMatch keeps authentic v1.0 x200 upgrades.
+		if world != null and world.has_method("is_arena_extended") and world.is_arena_extended():
+			target_mult = 1
+		else:
+			target_mult = 200
+		# Apply difficulty zombie/devil speed scaling inside Arena too!
+		zombie_speed_mult = float(diff_preset.get("zombie_speed_scale", 0.8))
+		devil_speed_mult = float(diff_preset.get("devil_speed_scale", 0.82))
+		spawn_timer_zombie = int(diff_preset.get("arena_zombie_spawn_ticks", 36))
+		spawn_timer_devil = 220
 	else:
 		match diff:
-			0:
+			0: # BEGINNER: relaxed slow horde from Level 1
 				target_lv = 1
 				target_mult = 1
-			1:
-				target_lv = 10
+			1: # INTERMEDIATE: brisk weapons (UZI+Shotgun) with approachable Level 5 pace
+				target_lv = 5
 				target_mult = 10
-			2:
-				target_lv = 20
+			2: # EXPERT: retains high-intensity challenge
+				target_lv = 15
 				target_mult = 30
-			3:
-				target_lv = 35
+			3: # NIGHTMARE: hardcore relentless challenge
+				target_lv = 30
 				target_mult = 50
+		set_level(1, true)
 	for lv in range(2, target_lv + 1):
 		set_level(lv, true)
 	for m in range(2, target_mult + 1):
@@ -176,15 +193,35 @@ func apply_difficulty(diff: int, game_mode: String) -> void:
 # @GeneratedBy:AI
 func set_level(lv: int, silent: bool = false) -> void:
 	level_index = lv
+	if diff_preset.is_empty():
+		diff_preset = DifficultyCfg.get_preset(SaveData.difficulty)
 	var tbl: Dictionary = _levels_table[mini(lv, 100) - 1]
-	level_zombie_spawn_rate = tbl["z_rate"]
-	level_zombie_max = tbl["z_max"]
-	level_zombie_remaining = tbl["z_total"]
-	zombie_speed_mult = tbl["z_spd"]
-	level_devil_spawn_rate = tbl["d_rate"]
-	level_devil_max = tbl["d_max"]
-	level_devil_remaining = tbl["d_total"]
-	devil_speed_mult = tbl["d_spd"]
+	var extra := maxi(0, squad_size - 1)
+	var cnt_scale := float(diff_preset.get("zombie_count_scale", 1.0))
+	var spd_scale := float(diff_preset.get("zombie_speed_scale", 1.0))
+	var spd_cap := float(diff_preset.get("zombie_speed_cap", 5.0))
+	var d_spd_scale := float(diff_preset.get("devil_speed_scale", 1.0))
+
+	var base_z_tot: float = float(tbl["z_total"]) * cnt_scale
+	var base_z_max: float = float(tbl["z_max"]) * cnt_scale
+	if extra == 0:
+		level_zombie_spawn_rate = int(tbl["z_rate"])
+		level_zombie_max = mini(65, int(round(base_z_max)))
+		level_zombie_remaining = int(round(base_z_tot))
+		level_devil_max = int(tbl["d_max"])
+		level_devil_remaining = int(tbl["d_total"])
+	else:
+		# Smooth multi-player / bot squad scaling without overwhelming narrow corridors
+		level_zombie_spawn_rate = maxi(1, int(round(float(tbl["z_rate"]) / (1.0 + 0.15 * float(extra)))))
+		level_zombie_max = mini(65, int(round(base_z_max * (1.0 + 0.25 * float(extra)))))
+		level_zombie_remaining = int(round(base_z_tot * (1.0 + 0.35 * float(extra))))
+		var base_dmax: int = int(tbl["d_max"])
+		var base_dtot: int = int(tbl["d_total"])
+		level_devil_max = mini(6, base_dmax + (1 if extra >= 2 and base_dmax > 0 else 0))
+		level_devil_remaining = base_dtot + (1 if extra >= 2 and base_dtot > 0 else 0)
+	zombie_speed_mult = minf(float(tbl["z_spd"]) * spd_scale, spd_cap)
+	level_devil_spawn_rate = int(tbl["d_rate"])
+	devil_speed_mult = minf(float(tbl["d_spd"]) * d_spd_scale, spd_cap)
 
 	zombie_active = 0
 	devil_active = 0
@@ -193,6 +230,8 @@ func set_level(lv: int, silent: bool = false) -> void:
 	if not silent and world != null:
 		var lbl := str(lv) if lv <= 100 else "%d (FOREVER)" % lv
 		world.add_hud_message("-+-+-+- LEVEL %s -+-+-+-" % lbl, Color.WHITE)
+		if world.has_method("revive_fallen_bots"):
+			world.revive_fallen_bots()
 
 
 # @GeneratedBy:AI
@@ -269,13 +308,27 @@ func get_multiplier_ratio() -> float:
 # @GeneratedBy:AI
 func process_tick(game_mode: String, active_zombies: int, active_devils: int) -> void:
 	if game_mode == "DeathMatch":
+		if SaveData.dm_zombies_active and world != null:
+			var az_max := int(diff_preset.get("arena_zombie_max", 22))
+			var az_rate := int(diff_preset.get("arena_zombie_spawn_ticks", 36))
+			var ad_max := int(diff_preset.get("arena_devil_max", 2))
+			if active_zombies < az_max:
+				spawn_timer_zombie -= 1
+				if spawn_timer_zombie <= 0:
+					if world.spawn_zombie():
+						spawn_timer_zombie = az_rate
+			if SaveData.devils_active and active_devils < ad_max:
+				spawn_timer_devil -= 1
+				if spawn_timer_devil <= 0:
+					if world.spawn_devil():
+						spawn_timer_devil = 220
 		return
 	var no_enemies := (active_zombies == 0 and active_devils == 0)
 	if level_zombie_max <= 0 and level_devil_max <= 0 and no_enemies:
 		set_level(level_index + 1, false)
 		SoundManager.play_sfx("click")
 	else:
-		var cap := 60 if SaveData.high_detail else 40
+		var cap := 65 if SaveData.high_detail else 45
 		if zombie_active < mini(level_zombie_max, cap):
 			spawn_timer_zombie -= 1
 			if spawn_timer_zombie <= 0:

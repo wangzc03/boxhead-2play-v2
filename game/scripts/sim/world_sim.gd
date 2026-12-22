@@ -2,6 +2,8 @@
 class_name WorldSim
 extends RefCounted
 
+const BotAIScript = preload("res://scripts/sim/bot_ai.gd")
+const DifficultyCfg = preload("res://scripts/core/difficulty_config.gd")
 const CELL_SIZE: float = 32.0
 const BASE_FPS: float = 25.0
 
@@ -59,6 +61,7 @@ var sp_zombie: Array = []
 var sp_devil: Array = []
 var sp_player: Array = []
 var sp_player_start: Dictionary = {}
+var timed_spawners: Array = [] # Custom-map timed respawners for barrels/mines/fake_walls
 
 # Camera & visual FX state
 var screen_size: Vector2 = Vector2(640.0, 480.0)
@@ -78,9 +81,19 @@ var floating_scores: Array = []
 var hud_messages: Array = []
 var pending_decals: Array = [] # { "type": "blood"|"scorch", "x": float, "y": float }
 
+# Stage 4 & 5: Arena / TDM scoreboard, wheel multiplier & winner metadata
+var arena_mode: String = "CLASSIC" # "CLASSIC", "FFA", "TDM"
+var arena_target_score: int = 200
+var arena_scores: Dictionary = {} # key: team_id (TDM: 1/2) or player_index (FFA) -> int
+var arena_wheels: Dictionary = {} # key -> float (0.0..10.0), adds floor(wheel) pts/sec!
+var arena_wheel_timers: Dictionary = {} # key -> int ticks before wheel starts decaying
+var arena_winner_text: String = ""
+var arena_winner_char_idx: int = 0
+
 # Ambience state
 var _ambience_ticker: int = 0
 var _ambience_sample_idx: int = 0
+var _devil_spawn_seq: int = 0
 
 
 # @GeneratedBy:AI
@@ -116,23 +129,159 @@ func setup(mode: String, r_idx: int) -> void:
 	shake = Vector2.ZERO
 	brightness = 0.0
 	has_last_track = false
+	_devil_spawn_seq = 0
+	arena_scores.clear()
+	arena_wheels.clear()
+	arena_wheel_timers.clear()
+	arena_winner_text = ""
+	arena_winner_char_idx = SaveData.p1_character_index
 
 	_init_room_objects()
 	_validate_spawns()
 
-	# Spawn players
-	_spawn_player_0()
-	if game_mode != "Single":
-		_spawn_player_other(1)
+	# Determine Arena variant & spawn players / AI bots
+	if game_mode == "DeathMatch":
+		var use_ext := (SaveData.dm_bot_count > 0 or SaveData.dm_p2_is_bot or SaveData.dm_mode_variant == 1 or SaveData.dm_zombies_active)
+		if not use_ext:
+			arena_mode = "CLASSIC"
+		else:
+			arena_mode = "TDM" if SaveData.dm_mode_variant == 1 else "FFA"
+		arena_target_score = DM_KILL_TARGETS[clampi(SaveData.game_amount, 0, 3)] * 20
+		_spawn_arena_roster()
+	else:
+		arena_mode = "CLASSIC"
+		_spawn_coop_roster()
 
 	upgrades.apply_difficulty(SaveData.difficulty, game_mode)
 	if game_mode == "DeathMatch":
 		for p in players:
 			_reset_player_weapons(p)
+			# Extended Arena starts with un-upgraded base firearms so gunfights are tactical & fair!
+			if arena_mode != "CLASSIC":
+				for wid in ["uzi", "shotgun", "railgun", "rocket"]:
+					if p["weapons"].has(wid):
+						p["weapons"][wid]["active"] = true
+						var base_a: int = int(p["weapons"][wid]["base"]["total_ammo"])
+						# Keep rocket ammo modest in Arena to prevent explosion spam
+						p["weapons"][wid]["ammo"] = mini(base_a, 4) if wid == "rocket" else base_a
 
 	# Initialize camera immediately
 	_flush_pending()
 	_update_cameras()
+
+
+# @GeneratedBy:AI
+func is_arena_extended() -> bool:
+	return game_mode == "DeathMatch" and arena_mode != "CLASSIC"
+
+
+# @GeneratedBy:AI
+func is_split_screen() -> bool:
+	if game_mode != "DeathMatch":
+		return false
+	var human_cnt := 0
+	for p in players:
+		if not bool(p.get("is_bot", false)):
+			human_cnt += 1
+	return human_cnt >= 2
+
+
+# @GeneratedBy:AI
+func _pick_distinct_bot_char(used_chars: Array[int]) -> int:
+	var total := AssetDB.get_character_count()
+	for ci in range(total):
+		if not used_chars.has(ci):
+			used_chars.append(ci)
+			return ci
+	return randi() % maxi(1, total)
+
+
+# @GeneratedBy:AI
+func _spawn_coop_roster() -> void:
+	var used_chars: Array[int] = [SaveData.p1_character_index]
+	var p1 := _spawn_player_0()
+	p1["team_id"] = 1
+	p1["is_bot"] = false
+	p1["bot_label"] = ""
+
+	var max_bots := 3
+	if game_mode == "Coop":
+		used_chars.append(SaveData.p2_character_index)
+		var p2 := _spawn_player_other(1, false, SaveData.p2_character_index, 1, "")
+		max_bots = 2
+		p2["team_id"] = 1
+
+	var num_bots := clampi(SaveData.coop_bot_count, 0, max_bots)
+	for b_i in range(num_bots):
+		var c_idx := _pick_distinct_bot_char(used_chars)
+		var p_idx := players.size()
+		_spawn_player_other(p_idx, true, c_idx, 1, "BOT %d" % (b_i + 1))
+
+	upgrades.squad_size = players.size()
+	upgrades.set_level(1, true)
+
+
+# @GeneratedBy:AI
+func _spawn_arena_roster() -> void:
+	var used_chars: Array[int] = [SaveData.p1_character_index]
+	var p1 := _spawn_player_0()
+	p1["is_bot"] = false
+	p1["team_id"] = 1 if arena_mode == "TDM" else 0
+	p1["bot_label"] = "1P·RED" if arena_mode == "TDM" else "1P"
+
+	var p2_is_bot := SaveData.dm_p2_is_bot
+	var p2_char := _pick_distinct_bot_char(used_chars) if p2_is_bot else SaveData.p2_character_index
+	if not used_chars.has(p2_char):
+		used_chars.append(p2_char)
+
+	var extra_bots := clampi(SaveData.dm_bot_count, 0, 4)
+	# In TDM: if 2 humans & >=2 extra bots, put both humans on RED vs BLUE bots!
+	# Otherwise put P1 on RED and P2 on BLUE so teams stay balanced.
+	var p2_team := 0
+	if arena_mode == "TDM":
+		p2_team = 1 if (not p2_is_bot and extra_bots >= 2) else 2
+	var p2_lbl := ""
+	if arena_mode == "TDM":
+		p2_lbl = ("BOT 1·" if p2_is_bot else "2P·") + ("RED" if p2_team == 1 else "BLUE")
+	elif p2_is_bot:
+		p2_lbl = "BOT 1"
+	else:
+		p2_lbl = "2P"
+	_spawn_player_other(1, p2_is_bot, p2_char, p2_team, p2_lbl)
+
+	var bot_num := 2 if p2_is_bot else 1
+	for _i in range(extra_bots):
+		var c_idx := _pick_distinct_bot_char(used_chars)
+		var p_idx := players.size()
+		var t_id := 0
+		if arena_mode == "TDM":
+			# Balance Red vs Blue team headcount
+			var red_c := 0
+			var blue_c := 0
+			for ex in players:
+				if int(ex.get("team_id", 0)) == 1:
+					red_c += 1
+				elif int(ex.get("team_id", 0)) == 2:
+					blue_c += 1
+			t_id = 1 if red_c < blue_c else 2
+		var lbl := "BOT %d" % bot_num
+		if arena_mode == "TDM":
+			lbl += "·RED" if t_id == 1 else "·BLUE"
+		_spawn_player_other(p_idx, true, c_idx, t_id, lbl)
+		bot_num += 1
+
+	# Initialize Arena scoreboard keys
+	if arena_mode == "TDM":
+		for tid in [1, 2]:
+			arena_scores[tid] = 0
+			arena_wheels[tid] = 0.0
+			arena_wheel_timers[tid] = 0
+	elif arena_mode == "FFA":
+		for p in players:
+			var k := int(p["player_index"])
+			arena_scores[k] = 0
+			arena_wheels[k] = 0.0
+			arena_wheel_timers[k] = 0
 
 
 # @GeneratedBy:AI
@@ -149,6 +298,7 @@ func dispose() -> void:
 	sp_devil.clear()
 	sp_player.clear()
 	sp_player_start.clear()
+	timed_spawners.clear()
 	if map != null:
 		for row in map.cells:
 			for c in row:
@@ -181,8 +331,97 @@ func _init_room_objects() -> void:
 		_spawn_barrel(Vector2(float(b[0]), float(b[1])), 0, 100.0)
 	for w in room_data.get("walls", []):
 		_spawn_fake_wall(Vector2(float(w[0]), float(w[1])), 0)
+	for mn in room_data.get("mines", []):
+		_spawn_mine(Vector2(float(mn[0]), float(mn[1])), 0, 100.0)
 	for pk in room_data.get("pickups", []):
 		_spawn_pickup(Vector2(float(pk[0]), float(pk[1])), false, 0)
+
+	timed_spawners.clear()
+	for ts in room_data.get("timed_spawns", []):
+		if typeof(ts) != TYPE_DICTIONARY:
+			continue
+		var ptype := str(ts.get("type", "barrel"))
+		if ptype != "barrel" and ptype != "mine" and ptype != "fake_wall":
+			continue
+		var pos := Vector2(float(ts.get("x", 1.5)), float(ts.get("y", 1.5)))
+		var interval_sec := maxf(1.0, float(ts.get("interval", 15.0)))
+		var interval_ticks := maxi(25, int(round(interval_sec * BASE_FPS)))
+		var initial_spawn := bool(ts.get("initial", true))
+		var entry := {
+			"type": ptype,
+			"pos": pos,
+			"cell": map.get_cell(pos.x, pos.y),
+			"interval_ticks": interval_ticks,
+			"timer": 0 if initial_spawn else interval_ticks,
+			"active_uid": 0,
+		}
+		if initial_spawn:
+			var spawned := _spawn_timed_prop(entry)
+			if not spawned.is_empty():
+				entry["active_uid"] = int(spawned["uid"])
+		timed_spawners.append(entry)
+
+
+# @GeneratedBy:AI
+func _spawn_timed_prop(entry: Dictionary) -> Dictionary:
+	var pos: Vector2 = entry["pos"]
+	match str(entry["type"]):
+		"barrel":
+			return _spawn_barrel(pos, 0, 100.0)
+		"mine":
+			return _spawn_mine(pos, 0, 100.0)
+		"fake_wall":
+			return _spawn_fake_wall(pos, 0)
+	return {}
+
+
+# @GeneratedBy:AI
+func _is_thing_alive(uid: int) -> bool:
+	if uid <= 0 or _pending_delete.has(uid):
+		return false
+	for t in things:
+		if int(t["uid"]) == uid:
+			return true
+	for t in _pending_add:
+		if int(t["uid"]) == uid:
+			return true
+	return false
+
+
+# @GeneratedBy:AI
+func _update_timed_spawns() -> void:
+	if timed_spawners.is_empty():
+		return
+	for entry in timed_spawners:
+		var uid := int(entry["active_uid"])
+		if uid > 0:
+			if _is_thing_alive(uid):
+				continue
+			# Prop was destroyed / detonated — start respawn countdown
+			entry["active_uid"] = 0
+			entry["timer"] = int(entry["interval_ticks"])
+			continue
+		var rem := int(entry["timer"])
+		if rem > 0:
+			entry["timer"] = rem - 1
+			continue
+		# Ready to respawn — verify cell is free of blocking walls/objects/actors
+		var cell: BoxMap.Cell = entry["cell"]
+		if cell == null:
+			continue
+		var ptype := str(entry["type"])
+		var block_mask := BoxMap.COLLIDE_STATIC_IMPASSABLE | BoxMap.COLLIDE_OBJECT
+		if ptype != "mine":
+			block_mask |= BoxMap.COLLIDE_CREATURE | BoxMap.COLLIDE_PLAYER
+		else:
+			block_mask |= BoxMap.COLLIDE_CREATURE
+		if (cell.collide & block_mask) != 0:
+			continue
+		if ptype == "mine" and not cell.contains_class("mine").is_empty():
+			continue
+		var spawned := _spawn_timed_prop(entry)
+		if not spawned.is_empty():
+			entry["active_uid"] = int(spawned["uid"])
 
 
 # @GeneratedBy:AI
@@ -293,20 +532,21 @@ func _find_player_spawn_relative(other_pos: Vector2, want_close: bool) -> Dictio
 
 
 # @GeneratedBy:AI
-func _spawn_player_0() -> void:
+func _spawn_player_0() -> Dictionary:
 	var s := sp_player_start if not sp_player_start.is_empty() else _find_spawn_valid(sp_player, true)
 	if s.is_empty():
 		s = {"pos": Vector2(float(map.grid_w) * 0.5, float(map.grid_h) * 0.5), "angle": 0.0}
-	_create_player(0, s["pos"], float(s.get("angle", 0.0)))
+	return _create_player(0, s["pos"], float(s.get("angle", 0.0)), false, SaveData.p1_character_index, 0, "")
 
 
 # @GeneratedBy:AI
-func _spawn_player_other(p_idx: int) -> void:
+func _spawn_player_other(p_idx: int, is_bot: bool = false, char_override: int = -1, team_id: int = 0, bot_label: String = "") -> Dictionary:
 	var other_pos := Vector2(float(map.grid_w) * 0.5, float(map.grid_h) * 0.5)
 	if not players.is_empty():
 		other_pos = Vector2(float(players[0]["x"]), float(players[0]["y"]))
-	var s := _find_player_spawn_relative(other_pos, game_mode == "Coop")
-	_create_player(p_idx, s["pos"], float(s.get("angle", 0.0)))
+	var s := _find_player_spawn_relative(other_pos, game_mode != "DeathMatch")
+	var c_idx := char_override if char_override >= 0 else SaveData.p2_character_index
+	return _create_player(p_idx, s["pos"], float(s.get("angle", 0.0)), is_bot, c_idx, team_id, bot_label)
 
 
 # @GeneratedBy:AI
@@ -325,7 +565,28 @@ func spawn_devil() -> bool:
 	if s.is_empty():
 		return false
 	upgrades.devil_active += 1
-	_create_devil(s["pos"])
+	_devil_spawn_seq += 1
+	var gd_mode := SaveData.green_devil_mode
+	var spawn_green := false
+	if gd_mode > 0:
+		# Guarantee a Green Devil on the 2nd devil spawn for vivid red+green contrast, then ~38% thereafter
+		if _devil_spawn_seq == 2 or randf() < 0.38:
+			spawn_green = true
+	if spawn_green:
+		_create_green_devil(s["pos"])
+	else:
+		_create_devil(s["pos"])
+	return true
+
+
+# @GeneratedBy:AI
+func spawn_green_devil() -> bool:
+	var s := _find_spawn_valid(sp_devil, false)
+	if s.is_empty():
+		return false
+	upgrades.devil_active += 1
+	_devil_spawn_seq += 1
+	_create_green_devil(s["pos"])
 	return true
 
 
@@ -362,18 +623,30 @@ func _make_base_thing(cid: String, pos: Vector2, angle: float, owner_id: int) ->
 
 
 # @GeneratedBy:AI
-func _create_player(p_idx: int, pos: Vector2, angle: float) -> Dictionary:
+func _create_player(p_idx: int, pos: Vector2, angle: float, is_bot: bool = false, char_override: int = -1, team_id: int = 0, bot_label: String = "") -> Dictionary:
 	var t := _make_base_thing("player", Vector2(floor(pos.x) + 0.5, floor(pos.y) + 0.5), angle, 0)
-	var char_idx: int = SaveData.p1_character_index if p_idx == 0 else SaveData.p2_character_index
+	var char_idx: int = char_override if char_override >= 0 else (SaveData.p1_character_index if p_idx == 0 else SaveData.p2_character_index)
+	char_idx = clampi(char_idx, 0, AssetDB.CHARACTER_IDS.size() - 1)
 	t["player_index"] = p_idx
-	t["actor_id"] = AssetDB.CHARACTER_IDS[clampi(char_idx, 0, 3)]
+	t["char_index"] = char_idx
+	t["is_bot"] = is_bot
+	t["team_id"] = team_id
+	t["bot_label"] = bot_label
+	t["last_attacker_id"] = 0
+	t["actor_id"] = AssetDB.CHARACTER_IDS[char_idx]
 	t["flags"] = FLAG_COLLIDABLE
 	t["affect_flags"] = AFFECT_BULLET | AFFECT_EXPLOSION | AFFECT_ZOMBIE_ATTACK | AFFECT_PLAYER_LOS | AFFECT_FIREBALL
-	t["speed"] = 0.16
+	var base_spd := 0.16
+	if is_bot:
+		var dp: Dictionary = DifficultyCfg.get_preset(SaveData.difficulty)
+		var bscale := float(dp.get("bot_speed_scale", 0.88))
+		# Keep friendly Coop bots brisk enough to follow humans; scale Arena rival bots by difficulty!
+		base_spd *= (bscale if game_mode == "DeathMatch" else maxf(0.90, bscale))
+	t["speed"] = base_spd
 	t["mass"] = 2.0
 	t["max_life"] = 200.0
 	t["life"] = 200.0
-	t["invincible"] = 200
+	t["invincible"] = 200 if game_mode != "DeathMatch" else 50
 	t["state"] = "PLAYER_CONTROL"
 	t["base_state"] = "PLAYER_CONTROL"
 	t["return_state"] = "PLAYER_CONTROL"
@@ -385,7 +658,10 @@ func _create_player(p_idx: int, pos: Vector2, angle: float) -> Dictionary:
 	for wid in WEAPON_ORDER:
 		t["weapons"][wid] = _make_weapon(wid, wid == "pistol")
 	t["current_weapon"] = "pistol"
+	if is_bot:
+		BotAIScript.init_bot_memory(t)
 	map.mapwho_move(t)
+	_set_collide_cell(t, float(t["x"]), float(t["y"]), BoxMap.COLLIDE_PLAYER)
 	upgrades.total_player_count += 1
 	upgrades.player_count += 1
 	players.append(t)
@@ -459,6 +735,7 @@ func _create_zombie(pos: Vector2) -> Dictionary:
 func _create_devil(pos: Vector2) -> Dictionary:
 	var t := _make_base_thing("devil", Vector2(floor(pos.x) + 0.5, floor(pos.y) + 0.5), 0.0, 0)
 	t["actor_id"] = "devil"
+	t["devil_variant"] = "red"
 	t["flags"] = 0
 	t["radius"] = 0.42
 	t["height"] = 1.8
@@ -487,6 +764,27 @@ func _create_devil(pos: Vector2) -> Dictionary:
 	map.mapwho_move(t)
 	_creature_enter_map_init(t)
 	_add_thing(t)
+	return t
+
+
+# @GeneratedBy:AI
+func _create_green_devil(pos: Vector2) -> Dictionary:
+	# Green Devil (Bomber): exact same body scale as Red Devil, explodes on death when killed!
+	var t := _create_devil(pos)
+	t["actor_id"] = "green_devil"
+	t["devil_variant"] = "green"
+	t["base_speed"] = 0.038
+	t["speed"] = 0.038 * upgrades.devil_speed_mult
+	t["max_life"] = 550.0
+	t["life"] = 550.0
+	t["attack_range"] = 4.5
+	t["attack_damage"] = 35.0
+	t["fire_rate"] = 38
+	t["fire_cd"] = 15
+	t["melee_damage"] = 45.0
+	t["death_explosion_damage"] = 170.0
+	t["death_exploded"] = false
+	t["score"] = 800
 	return t
 
 
@@ -671,11 +969,12 @@ func _spawn_cluster_shell(pos: Vector2, angle: float, owner_id: int, damage: flo
 
 
 # @GeneratedBy:AI
-func _spawn_fireball(pos: Vector2, z: float, angle: float, owner_id: int, damage: float, dmg_multiply: bool) -> void:
+func _spawn_fireball(pos: Vector2, z: float, angle: float, owner_id: int, damage: float, dmg_multiply: bool, tint_green: bool = false) -> void:
 	var t := _make_base_thing("fireball", pos, angle, owner_id)
 	t["z"] = z
 	t["damage"] = damage
 	t["dmg_multiply"] = dmg_multiply
+	t["tint_green"] = tint_green
 	t["radius"] = 1.0 if dmg_multiply else 0.25
 	t["dx"] = cos(angle) * 0.15
 	t["dy"] = sin(angle) * 0.15
@@ -685,7 +984,7 @@ func _spawn_fireball(pos: Vector2, z: float, angle: float, owner_id: int, damage
 
 
 # @GeneratedBy:AI
-func _spawn_explosion(pos: Vector2, owner_id: int, damage: float, bigger_bang: int = 0, cluster: int = 0, delay: int = 0) -> void:
+func _spawn_explosion(pos: Vector2, owner_id: int, damage: float, bigger_bang: int = 0, cluster: int = 0, delay: int = 0, from_enemy: bool = false, tint_green: bool = false) -> void:
 	var t := _make_base_thing("explosion", pos, 0.0, 0) # MakeIDUnique!
 	t["placer_id"] = owner_id
 	t["damage"] = damage
@@ -693,6 +992,8 @@ func _spawn_explosion(pos: Vector2, owner_id: int, damage: float, bigger_bang: i
 	t["bigger_bang"] = bigger_bang
 	t["cluster"] = cluster
 	t["delay"] = delay
+	t["from_enemy"] = from_enemy
+	t["tint_green"] = tint_green
 	t["detonated"] = false
 	t["sprite_frame"] = 0.0
 	t["inited"] = false
@@ -790,14 +1091,22 @@ func step_tick() -> void:
 				_process_simple_effect(t)
 
 	_flush_pending()
+	_update_timed_spawns()
+	_flush_pending()
 
-	# Update BFS flowfield from all player cells
+	# Update BFS flowfield from all alive player cells
 	var p_cells: Array = []
 	for p in players:
-		p_cells.append(map.get_cell(float(p["x"]), float(p["y"])))
+		if (int(p["flags"]) & FLAG_DEAD) == 0:
+			p_cells.append(map.get_cell(float(p["x"]), float(p["y"])))
+	if p_cells.is_empty():
+		for p in players:
+			p_cells.append(map.get_cell(float(p["x"]), float(p["y"])))
 	map.update_navigation(p_cells)
 
 	upgrades.process_tick(game_mode, z_count, d_count)
+	if is_arena_extended():
+		_process_arena_wheel_tick()
 	_process_hud_effects()
 	_process_ambience(z_count)
 	_update_cameras()
@@ -841,19 +1150,30 @@ func _state_player_control(t: Dictionary) -> void:
 	if float(t["life"]) > 0.0 and float(t["life"]) < float(t["max_life"]):
 		t["life"] = minf(float(t["life"]) + float(t["max_life"]) / (BASE_FPS * 30.0), float(t["max_life"]))
 
-	var pfx := "p1_" if int(t["player_index"]) == 0 else "p2_"
+	var is_bot := bool(t.get("is_bot", false))
 	var spd: float = float(t["speed"])
-	var ix := (-1.0 if input_ctrl.get_key(pfx + "left").is_down() else (1.0 if input_ctrl.get_key(pfx + "right").is_down() else 0.0))
-	var iy := (-1.0 if input_ctrl.get_key(pfx + "up").is_down() else (1.0 if input_ctrl.get_key(pfx + "down").is_down() else 0.0))
+	var ix := 0.0
+	var iy := 0.0
+	var bot_in: Dictionary = {}
+
+	if is_bot:
+		bot_in = BotAIScript.compute_input(self, t)
+		ix = float(bot_in["move_x"])
+		iy = float(bot_in["move_y"])
+	else:
+		var pfx := "p1_" if int(t["player_index"]) == 0 else "p2_"
+		ix = (-1.0 if input_ctrl.get_key(pfx + "left").is_down() else (1.0 if input_ctrl.get_key(pfx + "right").is_down() else 0.0))
+		iy = (-1.0 if input_ctrl.get_key(pfx + "up").is_down() else (1.0 if input_ctrl.get_key(pfx + "down").is_down() else 0.0))
+
 	# Exact Boxhead non-normalized 8-direction delta!
 	t["dx"] = ix * spd
 	t["dy"] = iy * spd
 	if ix != 0.0 or iy != 0.0:
 		t["angle"] = wrap_angle(atan2(iy, ix))
 
-	# Co-op tether (KeepDistance: max 19 X, 13 Y)
-	if game_mode == "Coop":
-		var other := _get_other_player(t)
+	# Co-op tether between the two human players (KeepDistance: max 19 X, 13 Y)
+	if game_mode == "Coop" and not is_bot:
+		var other := _get_other_human_player(t)
 		if not other.is_empty() and (int(other["flags"]) & FLAG_DEAD) == 0:
 			var ox: float = float(other["x"])
 			var oy: float = float(other["y"])
@@ -874,24 +1194,29 @@ func _state_player_control(t: Dictionary) -> void:
 	t["y"] = np.y
 	map.mapwho_move(t)
 
-	# Weapon switching
-	var want_w := ""
-	if game_mode == "Single":
-		for wid in WEAPON_ORDER:
-			var knum: int = int(WEAPON_SPECS[wid]["key"])
-			if input_ctrl.get_key("select_%d" % knum).consume_released():
-				want_w = wid
-	if input_ctrl.get_key(pfx + "next").consume_released():
-		want_w = _cycle_weapon(t, 1)
-	if input_ctrl.get_key(pfx + "prev").consume_released():
-		want_w = _cycle_weapon(t, -1)
-	if not want_w.is_empty():
-		input_ctrl.get_key(pfx + "fire").renew()
-		_select_weapon(t, want_w)
+	if is_bot:
+		var want_w := str(bot_in.get("want_weapon", "pistol"))
+		if not want_w.is_empty() and want_w != str(t["current_weapon"]):
+			_select_weapon(t, want_w)
+		_update_bot_weapon(t, bot_in)
+	else:
+		var pfx := "p1_" if int(t["player_index"]) == 0 else "p2_"
+		var want_w := ""
+		if game_mode == "Single":
+			for wid in WEAPON_ORDER:
+				var knum: int = int(WEAPON_SPECS[wid]["key"])
+				if input_ctrl.get_key("select_%d" % knum).consume_released():
+					want_w = wid
+		if input_ctrl.get_key(pfx + "next").consume_released():
+			want_w = _cycle_weapon(t, 1)
+		if input_ctrl.get_key(pfx + "prev").consume_released():
+			want_w = _cycle_weapon(t, -1)
+		if not want_w.is_empty():
+			input_ctrl.get_key(pfx + "fire").renew()
+			_select_weapon(t, want_w)
 
-	# Weapon firing
-	var fire_key := input_ctrl.get_key(pfx + "fire")
-	_update_player_weapon(t, fire_key)
+		var fire_key := input_ctrl.get_key(pfx + "fire")
+		_update_player_weapon(t, fire_key)
 
 	# Animation update
 	var cur_wid: String = t["current_weapon"]
@@ -904,12 +1229,32 @@ func _state_player_control(t: Dictionary) -> void:
 
 
 # @GeneratedBy:AI
+func _update_bot_weapon(p: Dictionary, bot_in: Dictionary) -> void:
+	var w: Dictionary = p["weapons"][p["current_weapon"]]
+	upgrades.apply_weapon_upgrades(w)
+	if _is_weapon_empty(p, w):
+		_select_weapon(p, "pistol")
+		return
+	w["fire_cd"] = maxi(0, int(w["fire_cd"]) - 1)
+	if int(w["fire_cd"]) > 0:
+		return
+	var should_fire := bool(bot_in.get("fire_down", false)) if bool(w["auto"]) else bool(bot_in.get("fire_pressed", false))
+	if should_fire:
+		_fire_weapon(p, w, 0.25)
+
+
+# @GeneratedBy:AI
 func _state_player_dead(t: Dictionary) -> void:
 	if float(t["state_count"]) < BASE_FPS:
 		t["alpha"] = clampf(float(t["state_count"]) / BASE_FPS, 0.0, 1.0)
 		_check_player_dead_end_condition()
 	t["state_count"] -= 1.0
 	if float(t["state_count"]) < 0.0:
+		# In Single/Coop: dead Bots wait cleanly until next wave (revive_fallen_bots) instead of infinite instant respawn
+		if game_mode != "DeathMatch" and bool(t.get("is_bot", false)):
+			t["state"] = "BOT_WAIT_WAVE"
+			t["visible"] = false
+			return
 		t["state"] = "RESPAWN"
 		t["state_count"] = 25.0
 
@@ -920,7 +1265,7 @@ func _state_player_respawn(t: Dictionary) -> void:
 	if float(t["state_count"]) < 0.0:
 		var other := _get_other_player(t)
 		var other_pos := Vector2(float(other["x"]), float(other["y"])) if not other.is_empty() else Vector2(float(map.grid_w) * 0.5, float(map.grid_h) * 0.5)
-		var sp := _find_player_spawn_relative(other_pos, game_mode == "Coop")
+		var sp := _find_player_spawn_relative(other_pos, game_mode != "DeathMatch")
 		if not sp.is_empty():
 			t["alpha"] = 1.0
 			t["flags"] = FLAG_COLLIDABLE
@@ -929,14 +1274,36 @@ func _state_player_respawn(t: Dictionary) -> void:
 			t["y"] = sp["pos"].y
 			t["z"] = 0.0
 			t["angle"] = float(sp.get("angle", 0.0))
+			t["last_attacker_id"] = 0
 			map.mapwho_move(t)
-			t["invincible"] = 25 if game_mode == "DeathMatch" else 125
+			t["invincible"] = 35 if game_mode == "DeathMatch" else 125
 			t["life"] = float(t["max_life"])
 			_reset_player_weapons(t)
-			var pfx := "p1_" if int(t["player_index"]) == 0 else "p2_"
-			input_ctrl.get_key(pfx + "fire").renew()
+			if is_arena_extended():
+				for wid in ["uzi", "shotgun", "railgun", "rocket"]:
+					if t["weapons"].has(wid):
+						t["weapons"][wid]["active"] = true
+						var base_a: int = int(t["weapons"][wid]["base"]["total_ammo"])
+						t["weapons"][wid]["ammo"] = mini(base_a, 4) if wid == "rocket" else base_a
+			if not bool(t.get("is_bot", false)):
+				var pfx := "p1_" if int(t["player_index"]) == 0 else "p2_"
+				input_ctrl.get_key(pfx + "fire").renew()
 			upgrades.player_count += 1
 			_set_creature_state(t, "PLAYER_CONTROL")
+
+
+# @GeneratedBy:AI
+func revive_fallen_bots() -> void:
+	if game_mode == "DeathMatch":
+		return
+	var revived := 0
+	for p in players:
+		if bool(p.get("is_bot", false)) and (int(p["flags"]) & FLAG_DEAD) != 0:
+			p["state"] = "RESPAWN"
+			p["state_count"] = 1.0
+			revived += 1
+	if revived > 0:
+		add_hud_message("AI Teammates Reinforced!", Color(0.35, 0.95, 1.0))
 
 
 # @GeneratedBy:AI
@@ -944,13 +1311,22 @@ func _check_player_dead_end_condition() -> void:
 	if not complete_state.is_empty():
 		return
 	if game_mode == "DeathMatch":
-		var target := DM_KILL_TARGETS[clampi(SaveData.game_amount, 0, 3)]
-		if p1_deaths >= target:
-			complete_state = "player2 wins"
-		elif p2_deaths >= target:
-			complete_state = "player1 wins"
-	elif upgrades.player_count <= 0:
-		complete_state = "player dead"
+		if is_arena_extended():
+			_check_arena_win()
+		else:
+			var target := DM_KILL_TARGETS[clampi(SaveData.game_amount, 0, 3)]
+			if p1_deaths >= target:
+				complete_state = "player2 wins"
+			elif p2_deaths >= target:
+				complete_state = "player1 wins"
+	else:
+		# Coop / Single+Bots ends only when all HUMAN players are dead!
+		var alive_humans := 0
+		for p in players:
+			if not bool(p.get("is_bot", false)) and (int(p["flags"]) & FLAG_DEAD) == 0:
+				alive_humans += 1
+		if alive_humans <= 0:
+			complete_state = "player dead"
 
 
 # @GeneratedBy:AI
@@ -991,7 +1367,7 @@ func _select_weapon(p: Dictionary, wid: String) -> void:
 	if wid == "chargepack":
 		var placed := _get_player_chargepacks(int(p["owner_id"]))
 		w["detonate_next"] = (not placed.is_empty() and int(w["ammo"]) <= 0)
-	if prev != wid and game_mode == "Single":
+	if prev != wid and game_mode == "Single" and not bool(p.get("is_bot", false)):
 		add_hud_message(str(w["name"]) + " selected!", Color.WHITE)
 
 
@@ -1290,6 +1666,11 @@ func _set_creature_state(t: Dictionary, nstate: String) -> void:
 			t["anim_key"] = "dying"
 			t["anim_frame"] = 0.0
 			_log_kill(t)
+			# Green Devil (Bomber): explodes upon death!
+			if t["class_id"] == "devil" and str(t.get("devil_variant", "red")) == "green" and not bool(t.get("death_exploded", false)):
+				t["death_exploded"] = true
+				var boom_dmg := float(t.get("death_explosion_damage", 170.0))
+				_spawn_explosion(Vector2(float(t["x"]), float(t["y"])), 0, boom_dmg, 1, 0, 0, true, true)
 		"DEAD":
 			t["state_count"] = (BASE_FPS * 4.0) if t["class_id"] == "player" else (BASE_FPS * 2.0)
 			t["flags"] |= FLAG_SORT_FLOOR | FLAG_DEAD
@@ -1326,6 +1707,20 @@ func _process_creature_affects(t: Dictionary) -> void:
 		var ax: float = float(a["src_x"])
 		var ay: float = float(a["src_y"])
 		var dmg: float = float(a["damage"])
+		var att_id: int = int(a.get("attacker_id", 0))
+		# Prevent friendly fire between teammates in TDM mode (and never hurt self in TDM)
+		if t["class_id"] == "player" and arena_mode == "TDM" and att_id > 0:
+			var att_p := _find_player_by_uid(att_id)
+			if not att_p.is_empty() and int(att_p.get("team_id", 0)) == int(t.get("team_id", 0)) and int(att_p["uid"]) != int(t["uid"]):
+				continue
+		# Scale incoming damage from Arena enemy bots by difficulty so low/normal difficulty feels fair & forgiving!
+		if t["class_id"] == "player" and not bool(t.get("is_bot", false)) and game_mode == "DeathMatch" and att_id > 0:
+			var att_b := _find_player_by_uid(att_id)
+			if not att_b.is_empty() and bool(att_b.get("is_bot", false)):
+				var dp_dmg: Dictionary = DifficultyCfg.get_preset(SaveData.difficulty)
+				dmg *= float(dp_dmg.get("bot_enemy_damage_scale", 1.0))
+		if att_id > 0:
+			t["last_attacker_id"] = att_id
 		if atype == AFFECT_BULLET:
 			if t["class_id"] == "player" and not damage_active:
 				continue
@@ -1347,7 +1742,7 @@ func _process_creature_affects(t: Dictionary) -> void:
 			t["angle"] = wrap_angle(atan2(push.y, push.x) + PI)
 			_set_creature_state(t, "BULLET_HIT")
 		elif atype == AFFECT_EXPLOSION:
-			if t["class_id"] == "player" and not damage_active:
+			if t["class_id"] == "player" and not damage_active and not bool(a.get("from_enemy", false)):
 				continue
 			var rng: float = float(a["range"])
 			var d := Vector2(float(t["x"]), float(t["y"])).distance_to(Vector2(ax, ay))
@@ -1542,9 +1937,12 @@ func _process_devil(t: Dictionary) -> void:
 			if target.is_empty():
 				_set_creature_state(t, "WAIT")
 				return
-			# Attack decision (LOS check within range 5 in facing direction)
-			if _devil_can_shoot(t, target):
+			var is_green := (str(t.get("devil_variant", "red")) == "green")
+			var ranged_enabled := (not is_green) or (SaveData.green_devil_mode == 2)
+			# Attack decision (LOS check within range in facing direction)
+			if ranged_enabled and _devil_can_shoot(t, target):
 				t["dmg_multiply"] = false
+				t["melee_strike"] = false
 				t["attack_angle"] = wrap_angle(atan2(float(target["y"]) - float(t["y"]), float(target["x"]) - float(t["x"])))
 				_set_creature_state(t, "ATTACK")
 				return
@@ -1554,9 +1952,14 @@ func _process_devil(t: Dictionary) -> void:
 			var ang := atan2(floor(float(target["y"])) + 0.5 - float(t["y"]), floor(float(target["x"])) + 0.5 - float(t["x"]))
 			var tdir := angle_to_dir(ang)
 			var cf := map.collide_flags_in_dir(cur_c, tdir)
+			if is_green and not ranged_enabled and (cf & BoxMap.COLLIDE_PLAYER) != 0:
+				t["melee_strike"] = true
+				_set_state_with_dir(t, "ATTACK", cdir, tdir, false)
+				return
 			if (cf & BoxMap.COLLIDE_OBJECT) != 0:
 				t["attack_angle"] = BoxMap.DIR_ANGLES[cdir]
 				t["dmg_multiply"] = true
+				t["melee_strike"] = false
 				_set_state_with_dir(t, "ATTACK", cdir, tdir, false)
 				return
 			var ndir := map.nav_direction(cur_c, cdir, tdir, BoxMap.COLLIDE_NON_MOVABLE)
@@ -1581,11 +1984,21 @@ func _process_devil(t: Dictionary) -> void:
 			var aspd := minf(0.2 * (float(t["speed"]) * 25.0 * 1.5), 1.0)
 			var ended := _animate_actor(t, aspd)
 			var new_fi := int(floor(float(t["anim_frame"])))
-			if new_fi != old_fi and new_fi == 3:
+			if bool(t.get("melee_strike", false)):
+				if new_fi != old_fi and new_fi == 3:
+					var cur_c := map.get_cell(float(t["x"]), float(t["y"]))
+					var dd := BoxMap.DIR_DELTAS[angle_to_dir(float(t["angle"]))]
+					var adj := map.get_cell_i(cur_c.x + dd.x, cur_c.y + dd.y)
+					for obj in adj.objects:
+						if (int(obj["affect_flags"]) & AFFECT_ZOMBIE_ATTACK) != 0 and int(obj["owner_id"]) != int(t["owner_id"]):
+							obj["affectors"].append({"type": AFFECT_ZOMBIE_ATTACK, "src_x": float(t["x"]), "src_y": float(t["y"]), "damage": float(t.get("melee_damage", 45.0))})
+			elif new_fi != old_fi and new_fi == 3:
 				var fpos := _get_devil_hand_pos(t)
-				_spawn_fireball(Vector2(fpos.x, fpos.y), fpos.z, float(t["attack_angle"]), int(t["owner_id"]), float(t["attack_damage"]), bool(t["dmg_multiply"]))
+				var tint_g := (str(t.get("devil_variant", "red")) == "green")
+				_spawn_fireball(Vector2(fpos.x, fpos.y), fpos.z, float(t["attack_angle"]), int(t["owner_id"]), float(t["attack_damage"]), bool(t["dmg_multiply"]), tint_g)
 				t["fire_cd"] = int(t["fire_rate"])
 			if ended:
+				t["melee_strike"] = false
 				_set_creature_state(t, t["return_state"])
 		"BULLET_HIT", "EXPLOSION_HIT", "ZOMBIE_HIT":
 			_state_creature_hit(t)
@@ -1789,7 +2202,7 @@ func _process_bullet(t: Dictionary) -> void:
 			t["dest_x"] = poi.x
 			t["dest_y"] = poi.y
 			if hit["type"] == "thing":
-				hit["thing"]["affectors"].append({"type": AFFECT_BULLET, "src_x": p1.x, "src_y": p1.y, "damage": float(t["damage"])})
+				hit["thing"]["affectors"].append({"type": AFFECT_BULLET, "src_x": p1.x, "src_y": p1.y, "damage": float(t["damage"]), "attacker_id": int(t["owner_id"])})
 			if (randi() % 3) == 0 and SaveData.high_detail:
 				_spawn_simple_effect("bullet_hit", poi, float(t["dest_z"]), 0.0, "bullet_hit", 1.0)
 			SoundManager.play_sfx("hit_wall_%d" % ((randi() % 3) + 1))
@@ -1825,7 +2238,7 @@ func _process_railgun(t: Dictionary) -> void:
 			p2 = poi
 		var victims := map.query_line_things(int(t["owner_id"]), p1, p2, 0.04, AFFECT_BULLET)
 		for v in victims:
-			v["affectors"].append({"type": AFFECT_BULLET, "src_x": p1.x, "src_y": p1.y, "damage": float(t["damage"])})
+			v["affectors"].append({"type": AFFECT_BULLET, "src_x": p1.x, "src_y": p1.y, "damage": float(t["damage"]), "attacker_id": int(t["owner_id"])})
 
 	t["dx"] = float(t["dx"]) * 0.75
 	t["dy"] = float(t["dy"]) * 0.75
@@ -1951,7 +2364,7 @@ func _process_explosion(t: Dictionary) -> void:
 			while a < TAU - 0.001:
 				var ang := a + randf() * (step * 0.25) - step * 0.125
 				var pos := Vector2(float(t["x"]) + cos(ang), float(t["y"]) + sin(ang))
-				_spawn_explosion(pos, int(t["placer_id"]), float(t["damage"]), 0, 0, 2 + (randi() % 4))
+				_spawn_explosion(pos, int(t["placer_id"]), float(t["damage"]), 0, 0, 2 + (randi() % 4), bool(t.get("from_enemy", false)), bool(t.get("tint_green", false)))
 				a += step
 
 	if not bool(t["detonated"]):
@@ -1964,7 +2377,7 @@ func _process_explosion(t: Dictionary) -> void:
 		var rng: float = float(t["range"])
 		var victims := map.query_area_things(float(t["x"]), float(t["y"]), rng, int(t["uid"]), AFFECT_EXPLOSION)
 		for v in victims:
-			v["affectors"].append({"type": AFFECT_EXPLOSION, "src_x": float(t["x"]), "src_y": float(t["y"]), "damage": float(t["damage"]), "range": rng})
+			v["affectors"].append({"type": AFFECT_EXPLOSION, "src_x": float(t["x"]), "src_y": float(t["y"]), "damage": float(t["damage"]), "range": rng, "from_enemy": bool(t.get("from_enemy", false)), "attacker_id": int(t.get("placer_id", 0))})
 		_emit_decal("scorch", float(t["x"]), float(t["y"]))
 		SoundManager.play_sfx("explosion")
 		map.mapwho_move(t)
@@ -1995,6 +2408,9 @@ func _process_simple_effect(t: Dictionary) -> void:
 
 # @GeneratedBy:AI
 func _log_kill(t: Dictionary) -> void:
+	if is_arena_extended():
+		_log_arena_kill(t)
+		return
 	match t["class_id"]:
 		"zombie":
 			upgrades.log_enemy_kill(false)
@@ -2018,6 +2434,107 @@ func _log_kill(t: Dictionary) -> void:
 	var vel := (Vector2(screen_size.x * 0.5, 0.0) - sp).normalized() * 5.0
 	if SaveData.high_detail:
 		floating_scores.append({"pos": sp, "vel": vel, "text": "+%d" % gained})
+
+
+# @GeneratedBy:AI
+func _log_arena_kill(t: Dictionary) -> void:
+	var cid: String = t["class_id"]
+	if cid == "player":
+		upgrades.player_count = maxi(0, upgrades.player_count - 1)
+		_try_drop_pickup(Vector2(float(t["x"]), float(t["y"])))
+	elif cid == "devil":
+		upgrades.devil_active = maxi(0, upgrades.devil_active - 1)
+		_try_drop_pickup(Vector2(float(t["x"]), float(t["y"])))
+	elif cid == "zombie":
+		upgrades.zombie_active = maxi(0, upgrades.zombie_active - 1)
+
+	var att_id := int(t.get("last_attacker_id", 0))
+	var killer := _find_player_by_uid(att_id)
+	# Ignore self-kills for awarding points
+	if killer.is_empty() or int(killer["uid"]) == int(t["uid"]):
+		return
+	if cid == "player" and arena_mode == "TDM" and int(killer.get("team_id", 0)) == int(t.get("team_id", 0)):
+		return
+
+	var key := int(killer.get("team_id", 1)) if arena_mode == "TDM" else int(killer["player_index"])
+	var pts := 1
+	var wheel_add := 0.35
+	if cid == "player":
+		pts = 20
+		wheel_add = 2.0
+	elif cid == "devil":
+		pts = 5
+		wheel_add = 1.0
+
+	arena_scores[key] = int(arena_scores.get(key, 0)) + pts
+	arena_wheels[key] = minf(10.0, float(arena_wheels.get(key, 0.0)) + wheel_add)
+	arena_wheel_timers[key] = int(BASE_FPS * 6.0)
+
+	if SaveData.high_detail and not is_split_screen():
+		var sp := cell_to_screen(Vector3(float(t["x"]), float(t["y"]), 0.0), camera_rect)
+		floating_scores.append({"pos": sp, "vel": Vector2(0.0, -2.5), "text": "+%d" % pts})
+	_check_arena_win()
+
+
+# @GeneratedBy:AI
+func _process_arena_wheel_tick() -> void:
+	for k in arena_wheels.keys():
+		var wv := float(arena_wheels[k])
+		var tm := int(arena_wheel_timers.get(k, 0))
+		if tm > 0:
+			arena_wheel_timers[k] = tm - 1
+		elif wv > 0.0:
+			arena_wheels[k] = maxf(0.0, wv - 0.02)
+	# Every 1.0 second (25 ticks), award floor(wheel) bonus points to each team/player!
+	if tick > 0 and (tick % int(BASE_FPS)) == 0:
+		for k in arena_wheels.keys():
+			var bonus := int(floor(float(arena_wheels[k])))
+			if bonus > 0:
+				arena_scores[k] = int(arena_scores.get(k, 0)) + bonus
+		_check_arena_win()
+
+
+# @GeneratedBy:AI
+func _check_arena_win() -> void:
+	if not complete_state.is_empty():
+		return
+	for k in arena_scores.keys():
+		if int(arena_scores[k]) >= arena_target_score:
+			if arena_mode == "TDM":
+				var tid := int(k)
+				arena_winner_text = "RED TEAM WINS!" if tid == 1 else "BLUE TEAM WINS!"
+				arena_winner_char_idx = SaveData.p1_character_index if tid == 1 else SaveData.p2_character_index
+				for p in players:
+					if int(p.get("team_id", 0)) == tid:
+						arena_winner_char_idx = int(p.get("char_index", arena_winner_char_idx))
+						break
+				complete_state = "player1 wins" if tid == 1 else "player2 wins"
+			else:
+				var pidx := int(k)
+				var wp: Dictionary = players[pidx] if pidx < players.size() else players[0]
+				var lbl := str(wp.get("bot_label", ""))
+				arena_winner_text = (lbl if not lbl.is_empty() else ("PLAYER %d" % (pidx + 1))) + " WINS!"
+				arena_winner_char_idx = int(wp.get("char_index", SaveData.p1_character_index))
+				complete_state = "player1 wins" if pidx == 0 else "player2 wins"
+			return
+
+
+# @GeneratedBy:AI
+func _find_player_by_uid(uid: int) -> Dictionary:
+	if uid <= 0:
+		return {}
+	for p in players:
+		if int(p["uid"]) == uid or int(p["owner_id"]) == uid:
+			return p
+	return {}
+
+
+# @GeneratedBy:AI
+func _get_other_human_player(p: Dictionary) -> Dictionary:
+	for o in players:
+		if int(o["uid"]) != int(p["uid"]) and not bool(o.get("is_bot", false)):
+			return o
+	return {}
 
 
 # @GeneratedBy:AI
@@ -2110,7 +2627,7 @@ func _process_ambience(z_count: int) -> void:
 
 # @GeneratedBy:AI
 func _update_cameras() -> void:
-	if game_mode == "DeathMatch":
+	if is_split_screen():
 		for i in range(mini(2, players.size())):
 			var p: Dictionary = players[i]
 			var sp := Vector2(float(p["x"]) * CELL_SIZE, float(p["y"]) * CELL_SIZE)
@@ -2118,10 +2635,15 @@ func _update_cameras() -> void:
 			var ry := clampf(round(sp.y - 240.0), CELL_SIZE, maxf(CELL_SIZE, map.world_h - 480.0 - CELL_SIZE))
 			dm_camera_rects[i] = Rect2(rx, ry, 480.0, 480.0)
 	else:
+		# Prioritize alive HUMAN players so AI bots never pull the camera away from real players!
 		var alive_pts: Array[Vector2] = []
 		for p in players:
-			if (int(p["flags"]) & FLAG_DEAD) == 0:
+			if not bool(p.get("is_bot", false)) and (int(p["flags"]) & FLAG_DEAD) == 0:
 				alive_pts.append(Vector2(float(p["x"]), float(p["y"])))
+		if alive_pts.is_empty():
+			for p in players:
+				if (int(p["flags"]) & FLAG_DEAD) == 0:
+					alive_pts.append(Vector2(float(p["x"]), float(p["y"])))
 		var desired := last_track_pos
 		if not alive_pts.is_empty():
 			desired = Vector2.ZERO

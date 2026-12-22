@@ -13,10 +13,19 @@ var difficulty: int = 0
 # 0=Slow (0.5x), 1=Normal (1.0x), 2=Fast (2.0x)
 var game_speed: int = 1
 var devils_active: bool = true
+# 0=Off, 1=Bomber Only (explodes on death), 2=Bomber + Ranged Prototype
+var green_devil_mode: int = 2
 var collisions_active: bool = true
 var damage_active: bool = true
 # 0=5, 1=10, 2=20, 3=50 frags in Deathmatch
 var game_amount: int = 1
+
+# Stage 4 & 5: Coop AI Bots (max 4 total on screen) & Local Arena/TDM Framework
+var coop_bot_count: int = 0 # 0..3 in Single, clamped to 0..2 in Coop
+var dm_mode_variant: int = 0 # 0=FFA, 1=TDM (Red vs Blue)
+var dm_bot_count: int = 0 # 0..4 extra bots in Arena
+var dm_p2_is_bot: bool = false # Allow 1 human to play Arena vs/with bots in fullscreen
+var dm_zombies_active: bool = false # Optional PvPvE zombies/devils inside Arena
 
 var level_index_single: int = 8
 var level_index_coop: int = 0
@@ -62,18 +71,19 @@ func _ready() -> void:
 
 # @GeneratedBy:AI
 func get_level_index(mode: String) -> int:
+	var total := AssetDB.get_room_count()
+	var idx := level_index_single
 	match mode:
 		"Coop":
-			return level_index_coop
+			idx = level_index_coop
 		"DeathMatch":
-			return level_index_deathmatch
-		_:
-			return level_index_single
+			idx = level_index_deathmatch
+	return posmod(idx, total)
 
 
 # @GeneratedBy:AI
 func set_level_index(mode: String, idx: int) -> void:
-	idx = posmod(idx, 18)
+	idx = posmod(idx, AssetDB.get_room_count())
 	match mode:
 		"Coop":
 			level_index_coop = idx
@@ -89,9 +99,15 @@ func reset_options() -> void:
 	difficulty = 0
 	game_speed = 1
 	devils_active = true
+	green_devil_mode = 2
 	collisions_active = true
 	damage_active = true
 	game_amount = 1
+	coop_bot_count = 0
+	dm_mode_variant = 0
+	dm_bot_count = 0
+	dm_p2_is_bot = false
+	dm_zombies_active = false
 	save_data()
 
 
@@ -140,9 +156,15 @@ func save_data() -> void:
 		"difficulty": difficulty,
 		"game_speed": game_speed,
 		"devils_active": devils_active,
+		"green_devil_mode": green_devil_mode,
 		"collisions_active": collisions_active,
 		"damage_active": damage_active,
 		"game_amount": game_amount,
+		"coop_bot_count": coop_bot_count,
+		"dm_mode_variant": dm_mode_variant,
+		"dm_bot_count": dm_bot_count,
+		"dm_p2_is_bot": dm_p2_is_bot,
+		"dm_zombies_active": dm_zombies_active,
 		"level_index_single": level_index_single,
 		"level_index_coop": level_index_coop,
 		"level_index_deathmatch": level_index_deathmatch,
@@ -177,14 +199,21 @@ func load_data() -> void:
 	difficulty = int(parsed.get("difficulty", difficulty))
 	game_speed = int(parsed.get("game_speed", game_speed))
 	devils_active = bool(parsed.get("devils_active", devils_active))
+	green_devil_mode = clampi(int(parsed.get("green_devil_mode", green_devil_mode)), 0, 2)
 	collisions_active = bool(parsed.get("collisions_active", collisions_active))
 	damage_active = bool(parsed.get("damage_active", damage_active))
 	game_amount = int(parsed.get("game_amount", game_amount))
+	coop_bot_count = clampi(int(parsed.get("coop_bot_count", coop_bot_count)), 0, 3)
+	dm_mode_variant = clampi(int(parsed.get("dm_mode_variant", dm_mode_variant)), 0, 1)
+	dm_bot_count = clampi(int(parsed.get("dm_bot_count", dm_bot_count)), 0, 4)
+	dm_p2_is_bot = bool(parsed.get("dm_p2_is_bot", dm_p2_is_bot))
+	dm_zombies_active = bool(parsed.get("dm_zombies_active", dm_zombies_active))
 	level_index_single = int(parsed.get("level_index_single", level_index_single))
 	level_index_coop = int(parsed.get("level_index_coop", level_index_coop))
 	level_index_deathmatch = int(parsed.get("level_index_deathmatch", level_index_deathmatch))
-	p1_character_index = clampi(int(parsed.get("p1_character_index", p1_character_index)), 0, 3)
-	p2_character_index = clampi(int(parsed.get("p2_character_index", p2_character_index)), 0, 3)
+	var max_char := maxi(0, AssetDB.CHARACTER_IDS.size() - 1)
+	p1_character_index = clampi(int(parsed.get("p1_character_index", p1_character_index)), 0, max_char)
+	p2_character_index = clampi(int(parsed.get("p2_character_index", p2_character_index)), 0, max_char)
 	dm_view_side = int(parsed.get("dm_view_side", dm_view_side)) % 2
 	last_username = str(parsed.get("last_username", last_username))
 	if parsed.has("p1_keys") and typeof(parsed["p1_keys"]) == TYPE_DICTIONARY:
